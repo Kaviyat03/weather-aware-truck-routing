@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/methodology", "destination": "/index.html" }
+  ]
+}

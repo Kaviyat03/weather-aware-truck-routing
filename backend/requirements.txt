@@ -1,0 +1,6 @@
+Django==5.2.20
+djangorestframework==3.18.3
+django-cors-headers==4.9.0
+python-dotenv==1.2.4
+truststore==0.10.5
+waitress==3.0.2
