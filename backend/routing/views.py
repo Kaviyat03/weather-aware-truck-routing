@@ -1,6 +1,7 @@
 import json
 from datetime import datetime
 from hashlib import sha256
+from time import monotonic
 
 from django.conf import settings
 from django.core.cache import cache
@@ -16,6 +17,10 @@ from .recommendation import assess_route, recommend_route
 from .serializers import TripRequestSerializer
 from .tomtom import REQUESTED_ROUTE_COUNT, TomTomClient, TomTomError
 from .weather import OpenMeteoClient, attach_weather, forecast_hour, forecast_horizon
+
+
+# Leave time for response processing before the frontend's 60-second deadline.
+TRIP_RESPONSE_BUDGET_SECONDS = 55
 
 
 def _truck_routes(trip, profile):
@@ -49,6 +54,7 @@ def health_check(request):
 @api_view(['POST'])
 @parser_classes([JSONParser])
 def find_routes(request):
+    deadline = monotonic() + TRIP_RESPONSE_BUDGET_SECONDS
     serializer = TripRequestSerializer(data=request.data)
     if not serializer.is_valid():
         return Response({
@@ -86,7 +92,9 @@ def find_routes(request):
                         status=status.HTTP_400_BAD_REQUEST)
 
     with measure_stage(profile, 'weather'):
-        result['weather'] = attach_weather(result['routes'], OpenMeteoClient(settings.OPEN_METEO_API_KEY), as_of, profile)
+        result['weather'] = attach_weather(
+            result['routes'], OpenMeteoClient(settings.OPEN_METEO_API_KEY), as_of, profile, deadline=deadline,
+        )
     with measure_stage(profile, 'risk'):
         for route in result['routes']:
             assess_route(route, trip['loadWeight'], trip['interval'])

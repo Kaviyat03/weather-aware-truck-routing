@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -58,6 +58,8 @@ def provider_failure(status, body=b''):
 @override_settings(TOMTOM_API_KEY=TEST_KEY, ROUTE_CACHE_SECONDS=0)
 class FindRoutesTests(APISimpleTestCase):
     def setUp(self):
+        caches['weather'].clear()
+        self.addCleanup(caches['weather'].clear)
         self.departure = (timezone.now() + timedelta(hours=2)).replace(microsecond=0)
         self.trip = {
             'origin': '  Chicago, IL  ',
@@ -70,7 +72,7 @@ class FindRoutesTests(APISimpleTestCase):
         patcher = patch('routing.tomtom.open_https')
         self.open_url = patcher.start()
         self.addCleanup(patcher.stop)
-        weather_patcher = patch('routing.weather.OpenMeteoClient.fetch', side_effect=lambda coords, days: [{} for _ in coords])
+        weather_patcher = patch('routing.weather.OpenMeteoClient.fetch', side_effect=lambda coords, days, **_: [{} for _ in coords])
         self.weather_fetch = weather_patcher.start()
         self.addCleanup(weather_patcher.stop)
 
@@ -344,7 +346,7 @@ class FindRoutesTests(APISimpleTestCase):
     def test_live_contract_enriches_every_mocked_route_before_ranking(self):
         first_hour = forecast_hour(self.departure)
         rows = {first_hour + 3600 * index: [10, 0, 0, 32, 0] for index in range(6)}
-        self.weather_fetch.side_effect = lambda coordinates, days: [rows for _ in coordinates]
+        self.weather_fetch.side_effect = lambda coordinates, days, **_: [rows for _ in coordinates]
         self.set_provider_routes(self.provider_route(), self.provider_route(1))
         result = self.request_routes().json()
         self.assertEqual(result['recommendation']['route_id'], 'route-1')
@@ -388,7 +390,7 @@ class FindRoutesTests(APISimpleTestCase):
     def test_all_routes_with_no_travel_checkpoints_have_no_recommendation(self):
         first_hour = forecast_hour(self.departure)
         rows = {first_hour + 3600 * index: [55 if index == 0 else 10, 0, 0, 32, 0] for index in range(6)}
-        self.weather_fetch.side_effect = lambda coordinates, days: [rows for _ in coordinates]
+        self.weather_fetch.side_effect = lambda coordinates, days, **_: [rows for _ in coordinates]
         self.set_provider_routes(*(self.provider_route(index) for index in range(3)))
 
         response = self.request_routes()
@@ -462,13 +464,13 @@ class FindRoutesTests(APISimpleTestCase):
         self.assertEqual(retry['X-Route-Cache'], 'miss')
 
     @override_settings(ROUTE_CACHE_SECONDS=120, ROUTE_API_TIMING=True)
-    def test_departure_change_requests_fresh_geometry_and_arrival_forecast(self):
+    def test_departure_change_requests_fresh_geometry_and_matches_cached_forecast_to_new_eta(self):
         cache.clear()
         self.addCleanup(cache.clear)
         depart = self.departure
         first_hour = forecast_hour(depart)
         rows = {first_hour + hour * 3600: [10 + hour, 0, 0, 32, 0] for hour in range(8)}
-        self.weather_fetch.side_effect = lambda coordinates, days: [rows for _ in coordinates]
+        self.weather_fetch.side_effect = lambda coordinates, days, **_: [rows for _ in coordinates]
         self.set_provider_routes(self.provider_route())
         first = self.request_routes()
         self.departure = depart + timedelta(hours=1)
@@ -478,6 +480,7 @@ class FindRoutesTests(APISimpleTestCase):
         for result in (first, second):
             self.assertEqual(result.status_code, 200)
             self.assertEqual(result['X-Route-Cache'], 'miss')
+        self.weather_fetch.assert_called_once()
         origin_before = first.json()['routes'][0]['checkpoints'][0]
         origin_after = second.json()['routes'][0]['checkpoints'][0]
         self.assertEqual(origin_after['estimated_arrival_time_utc'], self.departure.isoformat().replace('+00:00', 'Z'))
@@ -493,6 +496,25 @@ class FindRoutesTests(APISimpleTestCase):
         self.assertEqual(data['weather']['complete_checkpoints'], 0)
         self.assertIsNone(data['recommendation']['route_id'])
         self.assertTrue(all(route['risk_summary']['level'] == 'unknown' for route in data['routes']))
+
+    @override_settings(ROUTE_CACHE_SECONDS=120, ROUTE_API_TIMING=True, OPEN_METEO_API_KEY='')
+    def test_weather_quota_cooldown_keeps_three_routes_across_trip_requests(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.set_provider_routes(*(self.provider_route(i) for i in range(3)))
+        self.weather_fetch.side_effect = ForecastError('forecast_rate_limited', retry_after=180)
+        first = self.request_routes()
+        repeat = self.request_routes(loadWeight=45_000)
+
+        for result in (first, repeat):
+            self.assertEqual(result.status_code, 200)
+            data = result.json()
+            self.assertEqual(data['routeCount'], 3)
+            self.assertEqual(data['weather']['complete_checkpoints'], 0)
+            self.assertIsNone(data['recommendation']['route_id'])
+            self.assertEqual(len(data['weather']['locations'][0]['hourly']), 49)
+        self.weather_fetch.assert_called_once()
+        self.assertIn('open_meteo=0', repeat['X-Route-API-Requests'])
 
     def test_invalid_and_low_confidence_locations_return_field_error(self):
         for candidates in [[], [geocode_result('Other place', 26, -85, confidence=0.5)]]:

@@ -30,6 +30,28 @@ def environment_list(name, default=''):
     return [item.strip() for item in os.getenv(name, default).split(',') if item.strip()]
 
 
+def environment_integer(name, default, minimum, maximum):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = None
+    if value is None or not minimum <= value <= maximum:
+        raise ImproperlyConfigured(f'{name} must be an integer between {minimum} and {maximum}.')
+    return value
+
+
+OPEN_METEO_BATCH_SIZE = environment_integer('OPEN_METEO_BATCH_SIZE', 50, 1, 50)
+OPEN_METEO_CACHE_SECONDS = environment_integer('OPEN_METEO_CACHE_SECONDS', 600, 1, 3600)
+CACHES = {
+    'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'},
+    'weather': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'open-meteo-forecasts',
+        'OPTIONS': {'MAX_ENTRIES': 2000},
+    },
+}
+
+
 PRODUCTION = os.getenv('DJANGO_ENV', 'development').strip().lower() == 'production'
 DEBUG = not PRODUCTION and os.getenv('DJANGO_DEBUG', '1') == '1'
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY')

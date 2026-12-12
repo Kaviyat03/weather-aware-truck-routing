@@ -1,17 +1,24 @@
+import json
 import logging
 import ssl
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
 from http.client import HTTPException
 from math import ceil, isfinite
+from threading import Lock
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 import truststore
+from django.conf import settings
+from django.core.cache import caches
 from django.views.decorators.debug import sensitive_variables
 
-from .provider_http import open_https, read_json
+from .provider_http import open_https, read_json, read_payload
 
 
 logger = logging.getLogger(__name__)
@@ -20,10 +27,15 @@ SLIDER_HOURS = 48
 MAX_FORECAST_DAYS = 16
 MILLIMETERS_PER_INCH = Decimal('25.4')
 CENTIMETERS_PER_INCH = Decimal('2.54')
-BATCH_SIZE = 50
-BATCH_WORKERS = 3
-CONNECT_TIMEOUT_SECONDS = 4
-READ_TIMEOUT_SECONDS = 8
+CONNECT_TIMEOUT_SECONDS = 8
+READ_TIMEOUT_SECONDS = 20
+FIRST_BATCH_ATTEMPT_SECONDS = 18
+FORECAST_BUDGET_SECONDS = 36
+MAX_ATTEMPTS = 3
+MAX_INLINE_RETRY_DELAY = 2
+TRANSIENT_STATUSES = {408, 500, 502, 503, 504}
+RATE_LIMIT_COOLDOWNS = {'concurrency': 60, 'minute': 60, 'hour': 3600, 'day': 86_400, 'month': 86_400, 'unknown': 60}
+_upstream_lock = Lock()
 
 HOURLY_FIELDS = (
     'wind_speed_mph', 'rain_inches_per_hour', 'snowfall_inches_per_hour', 'temperature_f', 'weather_code',
@@ -47,7 +59,41 @@ ISSUE_MESSAGES = {
 
 
 class ForecastError(Exception):
-    pass
+    def __init__(self, code, *, retryable=False, retry_after=None, rate_window='unknown'):
+        super().__init__(code)
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.rate_window = rate_window
+
+
+def _retry_after_seconds(headers):
+    value = (headers.get('Retry-After') or '').strip() if headers is not None else ''
+    if not value:
+        return None
+    if value.isascii() and value.isdecimal():
+        return int(value) if len(value) <= 12 else None
+    try:
+        date = parsedate_to_datetime(value)
+        return max(0, ceil((date - datetime.now(UTC)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _rate_limit_window(error):
+    # Log only a fixed category. Provider bodies and headers can echo request details.
+    try:
+        data = json.loads(read_payload(error, 4096))
+        reason = data.get('reason') if isinstance(data, dict) else None
+    except (OSError, HTTPException, EOFError, ValueError):
+        return 'unknown'
+    if isinstance(reason, str):
+        reason = reason.strip().lower()
+        if reason.startswith('too many concurrent requests'):
+            return 'concurrency'
+        for prefix, window in (('minutely', 'minute'), ('hourly', 'hour'), ('daily', 'day'), ('monthly', 'month')):
+            if reason.startswith(f'{prefix} api request limit exceeded'):
+                return window
+    return 'unknown'
 
 
 def _utc(timestamp):
@@ -114,10 +160,11 @@ def _hourly_forecast(location):
 class OpenMeteoClient:
     def __init__(self, api_key=''):
         self._api_key = api_key
+        self.cache_scope = sha256(api_key.encode()).hexdigest() if api_key else 'public'
         self._context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
     @sensitive_variables()
-    def fetch(self, coordinates, days):
+    def fetch(self, coordinates, days, *, timeout=CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS):
         domain = 'customer-api.open-meteo.com' if self._api_key else 'api.open-meteo.com'
         params = {
             'latitude': ','.join(str(lat) for lat, _ in coordinates),
@@ -133,21 +180,31 @@ class OpenMeteoClient:
         if self._api_key:
             params['apikey'] = self._api_key
         url = f'https://{domain}/v1/forecast?{urlencode(params)}'
+        connect_timeout = min(CONNECT_TIMEOUT_SECONDS, timeout / 3)
+        read_timeout = min(READ_TIMEOUT_SECONDS, timeout - connect_timeout)
         try:
-            with open_https(url, connect_timeout=CONNECT_TIMEOUT_SECONDS, read_timeout=READ_TIMEOUT_SECONDS,
+            with open_https(url, connect_timeout=connect_timeout, read_timeout=read_timeout,
                             context=self._context) as response:
                 data = read_json(response)
         except HTTPError as error:
-            error.close()
+            with error:
+                retry_after = _retry_after_seconds(error.headers)
+                rate_window = _rate_limit_window(error) if error.code == 429 else 'unknown'
             code = {408: 'forecast_timeout', 429: 'forecast_rate_limited', 504: 'forecast_timeout'}.get(
                 error.code, 'forecast_provider_error',
             )
-            logger.warning('Open-Meteo forecast request returned HTTP %s (%s).', error.code, code)
-            raise ForecastError(code) from None
+            logger.warning('Open-Meteo HTTP %s (%s); endpoint=%s locations=%d quota_window=%s retry_after_seconds=%s.',
+                           error.code, code, domain, len(coordinates), rate_window, retry_after)
+            raise ForecastError(code, retry_after=retry_after, rate_window=rate_window,
+                                retryable=error.code in TRANSIENT_STATUSES) from None
         except (OSError, HTTPException, EOFError, ValueError) as error:
             reason = getattr(error, 'reason', error)
             code = 'forecast_timeout' if isinstance(reason, TimeoutError) else 'forecast_provider_error'
-            raise ForecastError(code) from None
+            if code == 'forecast_timeout':
+                phase = 'connect' if getattr(reason, 'provider_phase', None) == 'connect' else 'response'
+                logger.warning('Open-Meteo transport timeout; phase=%s locations=%d connect=%.1fs read=%.1fs.',
+                               phase, len(coordinates), connect_timeout, read_timeout)
+            raise ForecastError(code, retryable=isinstance(reason, (TimeoutError, ConnectionError, EOFError))) from None
 
         if isinstance(data, dict) and len(coordinates) == 1 and not data.get('error'):
             return [_hourly_forecast(data)]
@@ -164,33 +221,95 @@ class OpenMeteoClient:
         return forecasts
 
 
-def _batch_forecasts(client, batches, days, profile):
-    def request(batch):
+def _fetch_with_retry(client, batch, days, deadline, forecast_cache, cooldown_key, profile, *, recovering):
+    attempts = 1 if recovering else MAX_ATTEMPTS
+    timeout_limit = CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS if recovering else FIRST_BATCH_ATTEMPT_SECONDS
+    for attempt in range(attempts):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ForecastError('forecast_timeout')
+        if profile:
+            profile.count('open_meteo')
         try:
-            return client.fetch(batch, days), None
+            return client.fetch(batch, days, timeout=min(remaining, timeout_limit))
         except ForecastError as error:
-            return None, str(error)
+            code = str(error)
+            if code == 'forecast_rate_limited':
+                delay = error.retry_after if error.retry_after is not None else RATE_LIMIT_COOLDOWNS[error.rate_window]
+                forecast_cache.set(cooldown_key, code, timeout=max(1, delay))
+                logger.warning('Open-Meteo cooldown started for %s seconds (quota_window=%s).', max(1, delay), error.rate_window)
+                raise
+            delay = max(0.5 * 2 ** attempt, error.retry_after or 0)
+            # Schedule a timed-out batch after the other batches get their first attempt.
+            if (code == 'forecast_timeout' or not error.retryable or attempt + 1 == attempts
+                    or delay > MAX_INLINE_RETRY_DELAY or monotonic() + delay >= deadline):
+                if error.retryable and error.retry_after:
+                    forecast_cache.set(cooldown_key, code, timeout=error.retry_after)
+                raise
+            sleep(delay)
 
+
+def _batch_forecasts(client, coordinates, reference, days, profile, deadline):
+    forecast_cache = caches['weather']
+    scope = f'open-meteo:v1:{client.cache_scope}'
+    cooldown_key = f'{scope}:cooldown'
+    keys = {point: f'{scope}:{reference.date()}:{point[0]:.5f},{point[1]:.5f}' for point in coordinates}
     forecasts = {}
+
+    def missing_windows():
+        cached = forecast_cache.get_many(keys.values())
+        forecasts.update({point: cached[key][1] for point, key in keys.items() if key in cached})
+        return [point for point, key in keys.items() if key not in cached or cached[key][0] < days]
+
+    if not missing_windows():
+        return forecasts, set()
+
+    weather_deadline = monotonic() + FORECAST_BUDGET_SECONDS
+    deadline = min(deadline, weather_deadline) if deadline is not None else weather_deadline
     issues = set()
-    with ThreadPoolExecutor(max_workers=BATCH_WORKERS) as executor:
-        for start in range(0, len(batches), BATCH_WORKERS):
-            wave = batches[start:start + BATCH_WORKERS]
-            if profile:
-                profile.count('open_meteo', len(wave))
-            failures = []
-            for coordinates, (results, issue) in zip(wave, executor.map(request, wave)):
-                if issue:
-                    failures.append(issue)
-                else:
-                    forecasts.update(zip(coordinates, results))
-            issues.update(failures)
-            if 'forecast_rate_limited' in failures or len(failures) == len(wave):
+    if not _upstream_lock.acquire(timeout=max(0, deadline - monotonic())):
+        return forecasts, {'forecast_timeout'} if missing_windows() else set()
+    try:
+        pending = missing_windows()
+        if pending and (cooldown := forecast_cache.get(cooldown_key)):
+            return forecasts, {cooldown}
+
+        batch_size = settings.OPEN_METEO_BATCH_SIZE
+        batches = deque((pending[start:start + batch_size], None) for start in range(0, len(pending), batch_size))
+        while batches:
+            batch, retry_at = batches.popleft()
+            now = monotonic()
+            start = max(now, retry_at) if retry_at is not None else now
+            if start >= deadline:
+                issues.add('forecast_timeout')
+                logger.info('Open-Meteo forecast budget exhausted with %d batches pending.', len(batches) + 1)
                 break
+            if start > now:
+                sleep(start - now)
+            try:
+                results = _fetch_with_retry(client, batch, days, deadline, forecast_cache, cooldown_key, profile,
+                                            recovering=retry_at is not None)
+            except ForecastError as error:
+                code = str(error)
+                if code == 'forecast_timeout' and error.retryable and not error.retry_after and retry_at is None:
+                    batches.append((batch, monotonic() + 0.5))
+                    continue
+                issues.add(code)
+                if code != 'forecast_timeout' or error.retry_after:
+                    break
+                continue
+            fetched = dict(zip(batch, results))
+            forecasts.update({point: hourly for point, hourly in fetched.items() if hourly})
+            forecast_cache.set_many({
+                keys[point]: (days, hourly) for point, hourly in fetched.items()
+                if any(all(value is not None for value in row[:len(ESSENTIAL_FIELDS)]) for row in hourly.values())
+            }, timeout=settings.OPEN_METEO_CACHE_SECONDS)
+    finally:
+        _upstream_lock.release()
     return forecasts, issues
 
 
-def attach_weather(routes, client, now, profile=None):
+def attach_weather(routes, client, now, profile=None, *, deadline=None):
     reference = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
     reference_epoch = int(reference.timestamp())
     locations = {}
@@ -205,8 +324,7 @@ def attach_weather(routes, client, now, profile=None):
     horizon = forecast_horizon(reference)
     days = min(MAX_FORECAST_DAYS, (datetime.fromtimestamp(end, UTC).date() - reference.date()).days + 1)
     coordinates = list(locations)
-    batches = [coordinates[i:i + BATCH_SIZE] for i in range(0, len(coordinates), BATCH_SIZE)]
-    forecasts, issues = _batch_forecasts(client, batches, days, profile)
+    forecasts, issues = _batch_forecasts(client, coordinates, reference, days, profile, deadline)
     if last_eta >= horizon.timestamp():
         issues.add('forecast_horizon')
 

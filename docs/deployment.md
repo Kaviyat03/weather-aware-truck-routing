@@ -26,10 +26,22 @@ The start command declares HTTPS to Django because Render's public load balancer
 | `DJANGO_CORS_ORIGINS` | Exact frontend origin including `https://`, with no trailing slash |
 | `TOMTOM_API_KEY` | Server-side key with Geocoding and Routing access |
 | `OPEN_METEO_API_KEY` | Optional customer API key |
+| `OPEN_METEO_BATCH_SIZE` | `50` by default. Allowed range is `1`–`50` locations per HTTP request. |
+| `OPEN_METEO_CACHE_SECONDS` | `600` by default. Allowed range is `1`–`3600` seconds. |
 | `DJANGO_TRUST_HTTPS_PROXY` | `0` for the start command above |
 | `ROUTE_API_TIMING` | `0` normally, or `1` for operational diagnostics |
 
 Trip planning uses no database tables. The SQLite file is local. A persistent database would be needed if database-backed features were added later.
+
+### Open-Meteo quotas and verification
+
+The Waitress process sends one weather request at a time across trip submissions. Valid hourly data is cached by location and forecast window, so changed trip inputs can reuse overlapping forecasts. A 429 starts a cooldown for the configured endpoint or account. The backend follows `Retry-After` when provided and uses the quota category to choose a fallback. Trips can still use cached forecasts during cooldown. When essential arrival weather is missing, affected routes remain visible and ineligible for the recommendation. The cache and cooldown belong to a single backend process and reset on restart. Multiple instances would need shared storage and coordinated upstream access. [Django cache documentation](https://docs.djangoproject.com/en/5.2/topics/cache/) · [Retry-After HTTP header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Retry-After)
+
+A timed-out batch can get one retry after the untried batches. The weather scheduler caps its share of the remaining trip budget at 36 seconds, with socket timeout ceilings of 8 seconds for connection and 20 seconds for reading. A timeout log identifies the connection or response phase and the number of locations. At the INFO log level, the forecast client also reports when the budget prevents pending batches from starting.
+
+Render's default outbound IP ranges are shared across services in a region. Open-Meteo's free limits include one running request per IP, and batching can still consume quota for multiple locations. Shared outbound traffic can contribute to a 429. An HTTP status alone cannot identify the quota reached. If sustained quota or shared-egress errors affect the deployed app, set a valid customer key as `OPEN_METEO_API_KEY` on Render to use Open-Meteo's dedicated customer endpoint. Subscription allowances still apply. [Render outbound IPs](https://render.com/docs/outbound-ip-addresses) · [Open-Meteo concurrency guidance](https://github.com/open-meteo/open-meteo/issues/1650) · [Open-Meteo plans and call weighting](https://open-meteo.com/en/pricing)
+
+For the hosted smoke test, set `ROUTE_API_TIMING=1`, submit one normal trip, then repeat the same departure and checkpoint spacing. Check complete weather coverage, the heat layer and an eligible ETA recommendation. A fully cached response should report `open_meteo=0` in `X-Route-API-Requests`. If a 429 recurs, look for `endpoint`, `locations`, `quota_window` and `retry_after_seconds` in the Render logs. Those fields contain only the hostname, counts and fixed categories. Allow the cooldown to expire before probing the provider again.
 
 ## Vercel
 
