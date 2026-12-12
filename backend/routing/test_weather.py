@@ -112,9 +112,12 @@ class ForecastTests(SimpleTestCase):
         points = [checkpoint(40 + index / 100, -80, NOW + timedelta(days=20)) for index in range(BATCH_SIZE * 4)]
         client = Mock()
         client.fetch.side_effect = ForecastError('forecast_rate_limited')
-        result = attach_weather([{'checkpoints': points}], client, NOW)
+        with self.assertLogs('routing.weather', level='WARNING') as logs:
+            result = attach_weather([{'checkpoints': points}], client, NOW)
         self.assertEqual(client.fetch.call_count, 3)
         self.assertTrue(all(call.args[1] == 16 and len(call.args[0]) == BATCH_SIZE for call in client.fetch.call_args_list))
         self.assertTrue(all(point['weather'] is None for point in points))
         self.assertEqual(result['complete_checkpoints'], 0)
         self.assertEqual(len(result['issues']), 3)
+        self.assertIn(f'No complete arrival forecasts for {len(points)} checkpoints', logs.output[0])
+        self.assertIn('forecast_rate_limited', logs.output[0])

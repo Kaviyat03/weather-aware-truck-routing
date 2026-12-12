@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
+from django.core.cache import cache
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -96,11 +97,13 @@ class FindRoutesTests(APISimpleTestCase):
             ],
         }
 
-    def set_provider_routes(self, *routes):
+    def set_provider_routes(self, *routes, alternatives=()):
         self.open_url.side_effect = [
             provider_response({'results': [ORIGIN]}),
             provider_response({'results': [DESTINATION]}),
             provider_response({'routes': routes}),
+            *(item if isinstance(item, Exception) else provider_response({'routes': item}) for item in alternatives),
+            *(provider_response({'routes': []}) for _ in range(3)),
         ]
 
     def assert_safe_error(self, response, status, code):
@@ -245,6 +248,99 @@ class FindRoutesTests(APISimpleTestCase):
                 self.assertEqual(len(result['routes']), len(routes))
                 self.assertEqual(result['routes'][0]['progress'], [])
 
+    @override_settings(ROUTE_API_TIMING=True)
+    def test_waypoint_fallback_expands_one_or_two_primary_routes_to_three(self):
+        for count in (1, 2):
+            with self.subTest(primary=count):
+                self.open_url.reset_mock()
+                routes = [self.provider_route(index) for index in range(3)]
+                self.set_provider_routes(*routes[:count], alternatives=[(route,) for route in routes[count:]])
+                response = self.request_routes()
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([route['id'] for route in response.json()['routes']], ['route-1', 'route-2', 'route-3'])
+                self.assertIn(f'primary={count}, attempts={3 - count}', response['X-Route-Search'])
+                self.assertIn('normalized=3, duplicates=0', response['X-Route-Search'])
+                self.assertEqual(self.open_url.call_count, 6 - count)
+                for call in self.open_url.call_args_list[3:]:
+                    url = urlsplit(call.args[0])
+                    parameters = parse_qs(url.query)
+                    self.assertIn(':circle(', url.path)
+                    self.assertEqual(parameters['travelMode'], ['truck'])
+                    self.assertEqual(parameters['vehicleCommercial'], ['true'])
+                    self.assertEqual(parameters['departAt'], [self.departure.isoformat()])
+                    self.assertEqual(parameters['maxAlternatives'], ['0'])
+                    self.assertNotIn('vehicleWeight', parameters)
+                    self.assertLessEqual(call.kwargs['read_timeout'], 6)
+
+    @override_settings(ROUTE_API_TIMING=True)
+    def test_duplicate_and_excessive_fallbacks_are_rejected(self):
+        detour = self.provider_route(2)
+        detour['summary']['lengthInMeters'] = 700_000
+        self.set_provider_routes(self.provider_route(), self.provider_route(1), alternatives=[
+            (self.provider_route(),), (detour,), (self.provider_route(2),),
+        ])
+        response = self.request_routes()
+        self.assertEqual(response.json()['routeCount'], 3)
+        self.assertIn('attempts=3, raw=5, normalized=5, duplicates=1, rejected=1, accepted=3', response['X-Route-Search'])
+
+    @override_settings(ROUTE_API_TIMING=True)
+    def test_primary_detour_and_backtracking_are_replaced_by_practical_alternatives(self):
+        detour = self.provider_route(1)
+        detour['summary']['lengthInMeters'] = 500_000
+        backward = self.provider_route(2)
+        backward['legs'][0]['points'].insert(1, {'latitude': 42.2, 'longitude': -88.1})
+        backward['progress'][-1]['pointIndex'] = 3
+        self.set_provider_routes(self.provider_route(), detour, backward, alternatives=[
+            (self.provider_route(1),), (self.provider_route(2),),
+        ])
+        response = self.request_routes()
+        self.assertEqual(response.json()['routeCount'], 3)
+        self.assertIn('attempts=2, raw=5, normalized=5, duplicates=0, rejected=2, accepted=3',
+                      response['X-Route-Search'])
+
+    @override_settings(ROUTE_API_TIMING=True)
+    def test_fallback_quota_stops_search_without_discarding_valid_routes(self):
+        self.set_provider_routes(self.provider_route(), alternatives=[provider_failure(429)])
+        with self.assertLogs('django', level='INFO') as logs:
+            response = self.request_routes()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['routeCount'], 1)
+        self.assertIn('attempts=1', response['X-Route-Search'])
+        self.assertEqual(self.open_url.call_count, 4)
+        self.assertNotIn(TEST_KEY, '\n'.join(logs.output))
+
+    def test_fallback_timeout_can_try_the_other_side(self):
+        self.set_provider_routes(self.provider_route(), alternatives=[
+            TimeoutError(PROVIDER_URL), (self.provider_route(1),), (self.provider_route(2),),
+        ])
+        self.assertEqual(self.request_routes().json()['routeCount'], 3)
+        self.assertEqual(self.open_url.call_count, 6)
+        self.assertNotEqual(self.open_url.call_args_list[3].args[0], self.open_url.call_args_list[4].args[0])
+
+    def test_multileg_route_joins_geometry_and_remaps_global_progress(self):
+        route = self.provider_route()
+        a, joint, end = route['legs'][0]['points']
+        after = {'latitude': 40, 'longitude': -86.6}
+        route['legs'] = [
+            {'points': [a, joint], 'summary': {'lengthInMeters': 100_000, 'travelTimeInSeconds': 2_000}},
+            {'points': [joint, after, end], 'summary': {'lengthInMeters': 200_000, 'travelTimeInSeconds': 9_400}},
+        ]
+        route['progress'] = [
+            {'pointIndex': 0, 'distanceInMeters': 0, 'travelTimeInSeconds': 0},
+            {'pointIndex': 3, 'distanceInMeters': 200_000, 'travelTimeInSeconds': 7_000},
+            {'pointIndex': 4, 'distanceInMeters': 300_000, 'travelTimeInSeconds': 11_400},
+        ]
+        self.set_provider_routes(route)
+        response = self.request_routes()
+        self.assertEqual(response.status_code, 200)
+        normalized = response.json()['routes'][0]
+        self.assertEqual(normalized['coordinates'], [a, joint, after, end])
+        self.assertEqual([(p['pointIndex'], p['travelTimeSeconds']) for p in normalized['progress']],
+                         [(0, 0), (1, 2_000), (2, 7_000), (3, 11_400)])
+        checkpoints = normalized['checkpoints']
+        self.assertEqual(checkpoints[2]['cumulative_travel_time_seconds'], 1609)
+        self.assertEqual(checkpoints[-1]['estimated_arrival_time_utc'], normalized['arrivalTime'])
+
     def test_live_contract_enriches_every_mocked_route_before_ranking(self):
         first_hour = forecast_hour(self.departure)
         rows = {first_hour + 3600 * index: [10, 0, 0, 32, 0] for index in range(6)}
@@ -256,6 +352,38 @@ class FindRoutesTests(APISimpleTestCase):
         for candidate in result['routes']:
             self.assertEqual(candidate['risk_summary']['level'], 'low')
             self.assertEqual(candidate['checkpoints'][0]['weather']['wind_speed_mph'], 10)
+
+    def test_duplicate_geometry_does_not_become_a_third_option(self):
+        first = self.provider_route()
+        duplicate = self.provider_route()
+        points = duplicate['legs'][0]['points']
+        points.insert(1, {'latitude': (points[0]['latitude'] + points[1]['latitude']) / 2,
+                          'longitude': (points[0]['longitude'] + points[1]['longitude']) / 2})
+        duplicate['progress'][-1]['pointIndex'] = 3
+        duplicate['summary']['travelTimeInSeconds'] += 15
+        distinct = self.provider_route(1)
+        distinct['summary']['lengthInMeters'] = first['summary']['lengthInMeters']
+        distinct['progress'][-1]['distanceInMeters'] = first['summary']['lengthInMeters']
+        self.set_provider_routes(first, duplicate, distinct)
+        response = self.request_routes()
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result['routeCount'], 2)
+        self.assertEqual(result['requestedRouteCount'], 3)
+        self.assertEqual([route['id'] for route in result['routes']], ['route-1', 'route-2'])
+        self.assertEqual(result['routes'][0]['coordinates'], first['legs'][0]['points'])
+        self.assertEqual(self.open_url.call_count, 6)
+
+    def test_fractional_departure_uses_one_instant_for_routing_and_checkpoints(self):
+        self.set_provider_routes(self.provider_route())
+        response = self.request_routes(departureTime=self.departure.replace(microsecond=999000).isoformat())
+        self.assertEqual(response.status_code, 200)
+        departure = response.json()['routes'][0]['checkpoints'][0]['estimated_arrival_time_utc']
+        self.assertEqual(departure, self.departure.isoformat().replace('+00:00', 'Z'))
+        parameters = parse_qs(urlsplit(self.open_url.call_args_list[2].args[0]).query)
+        self.assertEqual(parameters['departAt'], [self.departure.isoformat()])
+        self.assertEqual(parameters['alternativeType'], ['anyRoute'])
 
     def test_all_routes_with_no_travel_checkpoints_have_no_recommendation(self):
         first_hour = forecast_hour(self.departure)
@@ -277,7 +405,7 @@ class FindRoutesTests(APISimpleTestCase):
     def test_geocoding_transport_timeout_retries_only_failed_lookup(self):
         self.open_url.side_effect = [
             URLError(TimeoutError(PROVIDER_URL)), provider_response({'results': [ORIGIN]}),
-            provider_response({'results': [DESTINATION]}), provider_response({'routes': [self.provider_route()]}),
+            provider_response({'results': [DESTINATION]}), provider_response({'routes': [self.provider_route(i) for i in range(3)]}),
         ]
         self.assertEqual(self.request_routes().status_code, 200)
         calls = self.open_url.call_args_list
@@ -287,7 +415,7 @@ class FindRoutesTests(APISimpleTestCase):
     def test_truncated_route_body_retries_only_route_request(self):
         self.open_url.side_effect = [
             provider_response({'results': [ORIGIN]}), provider_response({'results': [DESTINATION]}),
-            IncompleteRead(b''), provider_response({'routes': [self.provider_route()]}),
+            IncompleteRead(b''), provider_response({'routes': [self.provider_route(i) for i in range(3)]}),
         ]
         self.assertEqual(self.request_routes().status_code, 200)
         calls = self.open_url.call_args_list
@@ -307,7 +435,9 @@ class FindRoutesTests(APISimpleTestCase):
 
     @override_settings(ROUTE_CACHE_SECONDS=120, ROUTE_API_TIMING=True)
     def test_same_timed_trip_reuses_only_routes_when_interval_changes(self):
-        self.set_provider_routes(self.provider_route())
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.set_provider_routes(*(self.provider_route(i) for i in range(3)))
         first = self.request_routes()
         second = self.request_routes(interval=50)
         self.assertEqual(first.status_code, 200)
@@ -319,6 +449,39 @@ class FindRoutesTests(APISimpleTestCase):
         for phase in ('geocoding', 'routing', 'checkpoints', 'weather', 'risk', 'recommendation', 'total'):
             self.assertIn(f'{phase};dur=', first['Server-Timing'])
         self.assertEqual(second.json()['routes'][0]['checkpoints'][1]['distance_from_origin_miles'], 50)
+
+    @override_settings(ROUTE_CACHE_SECONDS=120, ROUTE_API_TIMING=True)
+    def test_retry_does_not_reuse_an_incomplete_route_result(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.set_provider_routes(self.provider_route())
+        self.assertEqual(self.request_routes().json()['routeCount'], 1)
+        self.set_provider_routes(self.provider_route(), alternatives=[(self.provider_route(1),), (self.provider_route(2),)])
+        retry = self.request_routes()
+        self.assertEqual(retry.json()['routeCount'], 3)
+        self.assertEqual(retry['X-Route-Cache'], 'miss')
+
+    @override_settings(ROUTE_CACHE_SECONDS=120, ROUTE_API_TIMING=True)
+    def test_departure_change_requests_fresh_geometry_and_arrival_forecast(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        depart = self.departure
+        first_hour = forecast_hour(depart)
+        rows = {first_hour + hour * 3600: [10 + hour, 0, 0, 32, 0] for hour in range(8)}
+        self.weather_fetch.side_effect = lambda coordinates, days: [rows for _ in coordinates]
+        self.set_provider_routes(self.provider_route())
+        first = self.request_routes()
+        self.departure = depart + timedelta(hours=1)
+        self.set_provider_routes(self.provider_route())
+        second = self.request_routes(departureTime=self.departure.isoformat())
+
+        for result in (first, second):
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result['X-Route-Cache'], 'miss')
+        origin_before = first.json()['routes'][0]['checkpoints'][0]
+        origin_after = second.json()['routes'][0]['checkpoints'][0]
+        self.assertEqual(origin_after['estimated_arrival_time_utc'], self.departure.isoformat().replace('+00:00', 'Z'))
+        self.assertEqual(origin_after['weather']['wind_speed_mph'], origin_before['weather']['wind_speed_mph'] + 1)
 
     def test_weather_timeout_retains_routes_without_a_recommendation(self):
         self.set_provider_routes(self.provider_route(), self.provider_route(1))
@@ -357,6 +520,21 @@ class FindRoutesTests(APISimpleTestCase):
                 result = TomTomClient(TEST_KEY).geocode(query, 'origin')
                 self.assertEqual(result['label'], ORIGIN['address']['freeformAddress'])
                 self.assertEqual(result['latitude'], ORIGIN['position']['lat'])
+
+    def test_city_state_zip_resolves_postal_area_without_selecting_a_street(self):
+        postal_area = {**ORIGIN, 'entityType': 'PostalCodeArea',
+                       'address': {**ORIGIN['address'], 'postalCode': '60601'}}
+        street = {**postal_area, 'entityType': None, 'position': DESTINATION['position']}
+        wrong_zip = {**postal_area, 'address': {**postal_area['address'], 'postalCode': '60602'}}
+        self.open_url.side_effect = [provider_response({'results': [street, wrong_zip, postal_area]})]
+        result = TomTomClient(TEST_KEY).geocode('Chicago, IL 60601', 'origin')
+        self.assertEqual(result['latitude'], ORIGIN['position']['lat'])
+
+        another_area = {**postal_area, 'position': DESTINATION['position']}
+        self.open_url.side_effect = [provider_response({'results': [postal_area, another_area]})]
+        with self.assertRaises(TomTomError) as caught:
+            TomTomClient(TEST_KEY).geocode('Chicago, IL 60601', 'origin')
+        self.assertEqual(caught.exception.code, 'ambiguous_location')
 
     def test_city_selection_prefers_larger_municipality_over_nearby_fragment(self):
         position = ORIGIN['position']

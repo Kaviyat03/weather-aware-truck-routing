@@ -7,6 +7,7 @@ body {
   height: 100%;
   background: #e2e8f0;
   z-index: 0;
+  scroll-margin-top: 64px;
 }
 
 .trip-map-message {
@@ -34,8 +35,12 @@ body {
   grid-row: span 2;
 }
 
-.leaflet-heatmap-layer {
+.weather-heat-layer {
   pointer-events: none;
+}
+
+.weather-heat-layer[hidden] {
+  display: none;
 }
 
 .trip-endpoint span {
@@ -76,10 +81,20 @@ body {
   color: #0f172a;
 }
 
+.trip-map .checkpoint-popup .leaflet-popup-close-button {
+  width: 32px;
+  height: 32px;
+  font-size: 20px;
+  line-height: 32px;
+}
+
+.checkpoint-popup .leaflet-popup-scrolled { overscroll-behavior: contain; }
+.checkpoint-popup-heading .map-summary-recommended { color: #115e59; font-weight: 700; }
+
 .checkpoint-popup-heading {
   display: grid;
   gap: 0.12rem;
-  padding-right: 0.5rem;
+  padding-right: 1rem;
 }
 
 .checkpoint-popup-heading strong {
@@ -143,6 +158,14 @@ body {
 }
 
 .route-map-label .route-map-label-recommended {
+  background: #ccfbf1;
+  color: #134e4a;
+}
+
+.route-map-label-recommended::after { content: " ★"; }
+
+.route-map-label .route-map-label-selected {
   color: #fff;
   background: #0f172a;
+  box-shadow: 0 0 0 1px #fff;
 }

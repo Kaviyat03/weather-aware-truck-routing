@@ -1,3 +1,4 @@
+import logging
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from django.views.decorators.debug import sensitive_variables
 from .provider_http import open_https, read_json
 
 
+logger = logging.getLogger(__name__)
 SECONDS_PER_HOUR = 3600
 SLIDER_HOURS = 48
 MAX_FORECAST_DAYS = 16
@@ -140,6 +142,7 @@ class OpenMeteoClient:
             code = {408: 'forecast_timeout', 429: 'forecast_rate_limited', 504: 'forecast_timeout'}.get(
                 error.code, 'forecast_provider_error',
             )
+            logger.warning('Open-Meteo forecast request returned HTTP %s (%s).', error.code, code)
             raise ForecastError(code) from None
         except (OSError, HTTPException, EOFError, ValueError) as error:
             reason = getattr(error, 'reason', error)
@@ -227,6 +230,9 @@ def attach_weather(routes, client, now, profile=None):
                 complete_count += 1
     if complete_count < total_count:
         issues.add('forecast_incomplete')
+    issue_codes = [issue for issue in ISSUE_MESSAGES if issue in issues]
+    if total_count and not complete_count:
+        logger.warning('No complete arrival forecasts for %s checkpoints (%s).', total_count, ', '.join(issue_codes))
 
     return {
         'reference_time_utc': _utc(reference_epoch),
@@ -234,5 +240,5 @@ def attach_weather(routes, client, now, profile=None):
         'locations': slider_samples,
         'complete_checkpoints': complete_count,
         'total_checkpoints': total_count,
-        'issues': [ISSUE_MESSAGES[issue] for issue in ISSUE_MESSAGES if issue in issues],
+        'issues': [ISSUE_MESSAGES[issue] for issue in issue_codes],
     }

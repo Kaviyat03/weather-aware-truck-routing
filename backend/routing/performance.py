@@ -13,6 +13,7 @@ class RoutePerformance:
         self.durations = {}
         self.calls = dict.fromkeys(('tomtom_geocoding', 'tomtom_routing', 'open_meteo'), 0)
         self.cache_hit = False
+        self.route_search = None
 
     @contextmanager
     def measure(self, name):
@@ -43,6 +44,8 @@ def route_performance_middleware(get_response):
         response['Server-Timing'] = metrics
         response['X-Route-API-Requests'] = counts
         response['X-Route-Cache'] = 'hit' if profile.cache_hit else 'miss'
+        if profile.route_search:
+            response['X-Route-Search'] = profile.route_search
         logger.info('Route API status=%s cache=%s upstream=(%s) timings=(%s)',
                     response.status_code, response['X-Route-Cache'], counts, metrics)
         return response

@@ -1,10 +1,13 @@
 export const METRICS = {
   wind: { label: "Wind", field: "wind_speed_mph", unit: "mph", bands: [25, 35, 45], limit: 55, inclusive: true,
-    colors: ["#7DD3FC", "#16A34A", "#EAB308", "#F97316", "#DC2626"] },
+    colors: ["#7DD3FC", "#16A34A", "#EAB308", "#F97316", "#DC2626"],
+    heatColors: ["#147BAA", "#13854A", "#A66D00", "#C2410C", "#B91C1C"] },
   rain: { label: "Rainfall", field: "rain_inches_per_hour", unit: "in/hr", bands: [0.1, 0.25, 0.5], limit: 1, inclusive: false,
-    colors: ["#7DD3FC", "#2563EB", "#1E3A8A", "#7E22CE", "#7F1D1D"], neutralZero: true },
+    colors: ["#7DD3FC", "#2563EB", "#1E3A8A", "#7E22CE", "#7F1D1D"],
+    heatColors: ["#216DAD", "#1D4ED8", "#1E3A8A", "#7E22CE", "#7F1D1D"], neutralZero: true },
   snow: { label: "Snowfall", field: "snowfall_inches_per_hour", unit: "in/hr", bands: [0.5, 1, 2], limit: 3, inclusive: false,
-    colors: ["#C4B5FD", "#8B5CF6", "#5B21B6", "#BE185D", "#7F1D1D"], neutralZero: true },
+    colors: ["#C4B5FD", "#8B5CF6", "#5B21B6", "#BE185D", "#7F1D1D"],
+    heatColors: ["#7453B0", "#6D28D9", "#5B21B6", "#A81955", "#7F1D1D"], neutralZero: true },
 };
 
 const LEVELS = ["low", "moderate", "high", "severe", "no_travel"];
@@ -16,11 +19,6 @@ export const MISSING_FORECAST_COLOR = "#64748B";
 export function forecastColor(metric, score, zero) {
   if (score === null) return MISSING_FORECAST_COLOR;
   return zero && metric.neutralZero ? NEUTRAL_FORECAST_COLOR : metric.colors[score];
-}
-
-export function heatGradient(metric) {
-  const weights = [0, ...metric.bands.map((threshold) => threshold / metric.limit), 1];
-  return Object.fromEntries(weights.map((weight, index) => [weight, metric.colors[index]]));
 }
 
 export function forecastTimestamp(weather, hour) {
@@ -35,6 +33,15 @@ export function weatherScore(value, metric) {
   if (!Number.isFinite(value) || value < 0) return null;
   if (metric.inclusive ? value >= metric.limit : value > metric.limit) return 4;
   return metric.bands.filter((threshold) => value >= threshold).length;
+}
+
+export function crossesRoundedRiskBoundary(weather, risk) {
+  return Object.entries(METRICS).some(([key, metric]) => {
+    const reading = weather?.[metric.field];
+    const score = risk.factors?.[key]?.score;
+    return Number.isFinite(reading) && Number.isInteger(score)
+      && weatherScore(Number(reading.toFixed(key === "wind" ? 1 : 3)), metric) !== score;
+  });
 }
 
 export function severityBands(metric) {
@@ -162,7 +169,7 @@ export function buildForecastFrame(shapes, weather, metric, hour) {
       available += 1;
       if (value > 0) {
         hasPositive = true;
-        points.push([location.latitude, location.longitude, Math.min(value / metric.limit, 1)]);
+        points.push([location.latitude, location.longitude, value]);
         if (Number.isFinite(direction) && direction >= 0 && direction <= 360) {
           // Meteorological bearings report where wind comes from.
           arrows.push({ position: routePoint(location), bearing: (direction + 180) % 360 });

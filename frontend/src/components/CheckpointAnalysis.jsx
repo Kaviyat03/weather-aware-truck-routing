@@ -5,6 +5,7 @@ import {
   TablePagination, TableRow, TextField, Typography,
 } from "@mui/material";
 import { RISK_STYLE, checkpointPage, formatUtc, formatWeather, isHazardousRisk, miles } from "../tripPresentation";
+import { crossesRoundedRiskBoundary } from "../forecastVisualization";
 import { RiskChip } from "./RouteOptions";
 
 const PAGE_SIZE = 10;
@@ -41,6 +42,9 @@ function CheckpointRow({ route, checkpoint, index, onInspect }) {
           <Typography variant="caption" display="block" sx={{ mt: 0.5 }}>Base weather risk · {RISK_STYLE[risk.base_level].label}</Typography>
         )}
         <Typography variant="body2" sx={{ mt: 0.5 }}>{risk.explanation}</Typography>
+        {crossesRoundedRiskBoundary(weather, risk) && (
+          <Typography variant="caption" color="text.secondary">Risk uses the unrounded forecast reading.</Typography>
+        )}
       </TableCell>
     </TableRow>
   );

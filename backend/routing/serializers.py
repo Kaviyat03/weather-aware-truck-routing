@@ -40,6 +40,8 @@ class TripRequestSerializer(serializers.Serializer):
     interval = serializers.ChoiceField(choices=[10, 25, 50])
 
     def validate_departureTime(self, value):
+        # TomTom receives whole-second departures, which also anchor checkpoint ETAs and caching.
+        value = value.replace(microsecond=0)
         now = timezone.now()
         if value <= now:
             raise serializers.ValidationError('Departure time must be in the future.')

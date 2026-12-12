@@ -9,7 +9,7 @@ import RecommendationPanel from "./components/RecommendationPanel";
 import RouteOptions from "./components/RouteOptions";
 import ForecastTimeline, { WeatherToolbar } from "./components/WeatherForecastControls";
 import { buildForecastFrame, forecastTimestamp, METRICS, prepareRoutes } from "./forecastVisualization";
-import { checkBackend, findRoutes } from "./services/api";
+import { findRoutes } from "./services/api";
 import { departureInputId, initialTripValues } from "./tripDraft";
 import { ROUTE_COLORS, formatUtc } from "./tripPresentation";
 import "./App.css";
@@ -46,20 +46,6 @@ const theme = createTheme({
 });
 
 function SiteHeader() {
-  const [online, setOnline] = useState(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    queueMicrotask(async () => {
-      if (signal.aborted) return;
-      const healthy = await checkBackend(signal);
-      if (!signal.aborted) setOnline(healthy);
-    });
-    return () => controller.abort();
-  }, []);
-
-  const status = online === null ? "Checking" : online ? "Live" : "Offline";
   return (
     <AppBar position="sticky" color="secondary" elevation={0} className="site-bar">
       <Box className="page-width site-header">
@@ -76,10 +62,6 @@ function SiteHeader() {
             <DashboardIcon name="shield" fontSize="small" /><span>How risk works</span>
           </NavLink>
         </Box>
-        <span className="site-status" data-status={status.toLowerCase()} role="status" aria-label="Connection status">
-          <span className="site-status-dot" aria-hidden="true" />
-          {status}
-        </span>
       </Box>
     </AppBar>
   );
@@ -125,9 +107,8 @@ export default function App() {
   const [routeError, setRouteError] = useState(null);
   const [loading, setLoading] = useState(false);
   const [draftChanged, setDraftChanged] = useState(false);
-  const submitting = useRef(false);
+  const activeRequest = useRef(null);
   const summaryRef = useRef(null);
-  const mapRef = useRef(null);
   const plannerId = useId();
   const result = plan?.result;
   const interval = plan?.trip.interval;
@@ -148,6 +129,11 @@ export default function App() {
     window.scrollTo(0, 0);
   }, [pathname]);
 
+  useEffect(() => () => {
+    activeRequest.current?.abort();
+    activeRequest.current = null;
+  }, []);
+
   const chooseRoute = useCallback((routeId) => {
     setSelectedId(routeId);
     setMapPopup(null);
@@ -156,7 +142,11 @@ export default function App() {
   const openCheckpoint = useCallback((routeId, index, focus = false) => {
     setSelectedId(routeId);
     setMapPopup((previous) => ({ routeId, index, focus, opening: (previous?.opening ?? 0) + 1 }));
-    if (focus) mapRef.current?.scrollIntoView({ block: "start" });
+  }, []);
+
+  const openRouteSummary = useCallback((routeId, position) => {
+    setSelectedId(routeId);
+    setMapPopup((previous) => ({ routeId, position, opening: (previous?.opening ?? 0) + 1 }));
   }, []);
 
   function togglePlanner() {
@@ -175,24 +165,35 @@ export default function App() {
     setRouteError(null);
   }
 
+  function retryTrip() {
+    if (Date.parse(plan.trip.departureTime) <= Date.now()) {
+      focusDeparture();
+      return;
+    }
+    handleTripSubmit(plan.trip);
+  }
+
   async function handleTripSubmit(nextPayload) {
-    if (submitting.current) return;
-    submitting.current = true;
+    if (activeRequest.current) return;
+    const request = new AbortController();
+    activeRequest.current = request;
     setRouteError(null);
-    setDraftChanged(true);
     setLoading(true);
     try {
-      const nextResult = await findRoutes(nextPayload);
+      const nextResult = await findRoutes(nextPayload, request.signal);
+      if (activeRequest.current !== request) return;
       setPlan({ result: nextResult, trip: nextPayload });
       chooseRoute(nextResult.recommendation.route_id ?? nextResult.routes[0]?.id ?? null);
       setDraftChanged(false);
       setPlannerOpen(false);
       requestAnimationFrame(() => summaryRef.current?.focus());
     } catch (error) {
-      setRouteError(error);
+      if (activeRequest.current === request) setRouteError(error);
     } finally {
-      submitting.current = false;
-      setLoading(false);
+      if (activeRequest.current === request) {
+        activeRequest.current = null;
+        setLoading(false);
+      }
     }
   }
 
@@ -208,19 +209,33 @@ export default function App() {
           </Typography>
         </header>
       )}
-      {result && draftChanged && (
+      {result && (draftChanged || loading || routeError) && (
         <Alert severity="info" role="status">
           Showing the previous trip plan for {result.origin.label} to {result.destination.label}.
-          {loading ? " Your updated trip is being checked." : " Select Find Routes to apply your edits."}
+          {loading ? " A new search is running." : draftChanged ? " Select Find Routes to apply your edits." : ""}
         </Alert>
       )}
-      {result && <RecommendationPanel result={result} loading={loading} onEditDeparture={focusDeparture} />}
+      {result && routeError && <Alert severity="error">{routeError.message}</Alert>}
+      {result && <RecommendationPanel result={result} loading={loading} onEditDeparture={focusDeparture}
+        onRetryWeather={draftChanged ? undefined : retryTrip} />}
       {result && result.routeCount < result.requestedRouteCount && (
-        <Alert severity="info">{result.routeCount} of {result.requestedRouteCount} truck routes were available for this trip.</Alert>
+        <Alert severity="info">
+          <Typography variant="body2">
+            Route search incomplete. Found {result.routeCount} of {result.requestedRouteCount} distinct truck routes.
+          </Typography>
+          {!draftChanged && <Button color="inherit" size="small" onClick={retryTrip} disabled={loading} sx={{ mt: 0.5 }}>
+            Retry route search
+          </Button>}
+        </Alert>
       )}
       {weather && (weather.issues?.length > 0 || weather.complete_checkpoints < weather.total_checkpoints) && (
         <Alert severity="warning">
           Arrival forecasts are incomplete. {weather.complete_checkpoints} of {weather.total_checkpoints} checkpoints have all required weather readings.
+          {weather.issues?.length > 0 && (
+            <Box component="ul" sx={{ mb: 0, mt: 0.5, pl: 2 }}>
+              {weather.issues.map((issue) => <li key={issue}>{issue}</li>)}
+            </Box>
+          )}
         </Alert>
       )}
       <div className="workspace-grid">
@@ -229,12 +244,12 @@ export default function App() {
             <Paper component="section" id={plannerId} className="planner-area" aria-labelledby="trip-planner" variant="outlined" sx={{ p: { xs: 2, lg: 2.5 } }}>
               <Typography id="trip-planner" variant="h2" sx={{ mb: 1 }}>Trip planner</Typography>
               <TripForm values={draft} onSubmit={handleTripSubmit} onChange={updateDraft} loading={loading} serverErrors={routeError?.fields} />
-              {routeError && <Alert severity={routeError.code === "no_routes" ? "warning" : "error"} sx={{ mt: 2 }}>{routeError.message}</Alert>}
+              {!result && routeError && <Alert severity={routeError.code === "no_routes" ? "warning" : "error"} sx={{ mt: 2 }}>{routeError.message}</Alert>}
             </Paper>
           )}
           {result && <RouteOptions result={result} selectedId={selectedId} onSelect={chooseRoute} />}
         </div>
-        <Paper component="section" variant="outlined" className="map-workspace" aria-labelledby="trip-map-title" aria-busy={loading} ref={mapRef}>
+        <Paper component="section" variant="outlined" className="map-workspace" aria-labelledby="trip-map-title" aria-busy={loading}>
           <Stack className="map-toolbar" direction="row" useFlexGap sx={{ flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 1.25 }}>
             <Typography id="trip-map-title" variant="h2">Trip corridor</Typography>
             {result && <WeatherToolbar {...{ weatherType, setWeatherType, heatmapEnabled, setHeatmapEnabled }} />}
@@ -242,8 +257,8 @@ export default function App() {
           <Box className="map-viewport">
             {loading && <LinearProgress aria-label="Finding routes and checking weather" sx={{ position: "absolute", inset: "0 0 auto", zIndex: 1 }} />}
             <Suspense fallback={<Box className="trip-map" sx={{ display: "grid", placeItems: "center" }} role="status">Loading map…</Box>}>
-              <WeatherMap {...{ result, shapes, frame, metric, selectedTime, selectedId, recommendedId, heatmapEnabled, loading, mapPopup }}
-                noRoutes={routeError?.code === "no_routes"} onSelect={chooseRoute} onOpen={openCheckpoint} />
+              <WeatherMap {...{ result, shapes, frame, interval, metric, selectedTime, selectedId, recommendedId, heatmapEnabled, loading, mapPopup }}
+                noRoutes={routeError?.code === "no_routes"} onSummarize={openRouteSummary} onOpen={openCheckpoint} />
             </Suspense>
           </Box>
           {result && <ForecastTimeline {...{ metric, forecastHour, setForecastHour, heatmapEnabled, selectedTime, frame }}

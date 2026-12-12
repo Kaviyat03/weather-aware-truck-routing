@@ -14,7 +14,7 @@ from .checkpoints import generate_checkpoints
 from .performance import measure_stage
 from .recommendation import assess_route, recommend_route
 from .serializers import TripRequestSerializer
-from .tomtom import TomTomClient, TomTomError
+from .tomtom import REQUESTED_ROUTE_COUNT, TomTomClient, TomTomError
 from .weather import OpenMeteoClient, attach_weather, forecast_hour, forecast_horizon
 
 
@@ -25,15 +25,16 @@ def _truck_routes(trip, profile):
         return client.plan_trip(origin, destination, departure)
 
     trip_key = json.dumps([origin.casefold(), destination.casefold(), departure.isoformat(timespec='seconds')])
-    key = f'truck-routes:{sha256(trip_key.encode()).hexdigest()}'
+    key = f'truck-routes:v3:{sha256(trip_key.encode()).hexdigest()}'
     result = cache.get(key)
-    if result is not None:
+    if result is not None and result['routeCount'] == REQUESTED_ROUTE_COUNT:
         if profile:
             profile.cache_hit = True
         return result
 
     result = client.plan_trip(origin, destination, departure)
-    cache.set(key, result, timeout=settings.ROUTE_CACHE_SECONDS)
+    if result['routeCount'] == REQUESTED_ROUTE_COUNT:
+        cache.set(key, result, timeout=settings.ROUTE_CACHE_SECONDS)
     return result
 
 

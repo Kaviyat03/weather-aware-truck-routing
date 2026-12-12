@@ -1,23 +1,23 @@
 import { Box, FormControlLabel, MenuItem, Slider, Stack, Switch, TextField, Typography } from "@mui/material";
-import { METRICS, MISSING_FORECAST_COLOR, NEUTRAL_FORECAST_COLOR, heatGradient, riskLevel, severityBands } from "../forecastVisualization";
+import { METRICS, MISSING_FORECAST_COLOR, NEUTRAL_FORECAST_COLOR, riskLevel, severityBands, weatherScore } from "../forecastVisualization";
 import { RISK_STYLE, formatUtc } from "../tripPresentation";
 import DashboardIcon from "./DashboardIcon";
 
 const marks = [0, 12, 24, 36, 48].map((value) => ({ value, label: `${value}h` }));
 
-function LegendItem({ color, hollow, children }) {
+function LegendItem({ color, heatColor, hollow, children }) {
   return (
     <Stack component="span" direction="row" spacing={1} sx={{ alignItems: "center" }}>
-      <Box component="span" aria-hidden="true" sx={{ width: 10, height: 10, borderRadius: "50%", flexShrink: 0,
-        bgcolor: hollow ? "transparent" : color, border: hollow ? `2px dashed ${color}` : "1px solid #475569" }} />
+      <Box component="span" aria-hidden="true" sx={{ width: heatColor ? 18 : 10, height: 10,
+        borderRadius: heatColor ? "3px" : "50%", flexShrink: 0,
+        background: heatColor ? `linear-gradient(90deg, ${color} 50%, ${heatColor} 50%)` : hollow ? "transparent" : color,
+        border: hollow ? `2px dashed ${color}` : "1px solid #475569" }} />
       <Typography component="span" variant="caption">{children}</Typography>
     </Stack>
   );
 }
 
 function Legend({ metric, heatmapEnabled, referenceTime, hasArrows }) {
-  const gradient = Object.entries(heatGradient(metric)).sort(([first], [second]) => Number(first) - Number(second))
-    .map(([stop, color]) => `${color} ${Number(stop) * 100}%`).join(", ");
   return (
     <Box component="details" className="forecast-legend">
       <Typography component="summary" variant="body2" fontWeight={700}
@@ -27,18 +27,16 @@ function Legend({ metric, heatmapEnabled, referenceTime, hasArrows }) {
           <Typography variant="subtitle2">{metric.label} at the preview hour ({metric.unit})</Typography>
           <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: "wrap" }}>
             {severityBands(metric).map((band, index) => (
-              <LegendItem key={band} color={metric.colors[index]}>{RISK_STYLE[riskLevel(index)].label} {band}</LegendItem>
+              <LegendItem key={band} color={metric.colors[index]} heatColor={heatmapEnabled ? metric.heatColors[index] : undefined}>
+                {RISK_STYLE[riskLevel(index)].label} {band}
+              </LegendItem>
             ))}
             {metric.neutralZero && <LegendItem color={NEUTRAL_FORECAST_COLOR}>Measured zero</LegendItem>}
             <LegendItem color={MISSING_FORECAST_COLOR} hollow>Unknown</LegendItem>
           </Stack>
-          {heatmapEnabled && <Box>
-            <Box aria-hidden="true" sx={{ height: 5, borderRadius: 2, background: `linear-gradient(90deg, ${gradient})` }} />
-            <Stack direction="row" sx={{ justifyContent: "space-between", mt: 0.5 }}>
-              <Typography variant="caption" color="text.secondary">{metric.label} heat intensity</Typography>
-              <Typography variant="caption" color="text.secondary">{metric.limit}+ {metric.unit}</Typography>
-            </Stack>
-          </Box>}
+          {heatmapEnabled && <Typography variant="caption" color="text.secondary">
+            Swatches show the route colour on the left and heatmap tint on the right. Heat blends nearby readings along each route and fades away from it.
+          </Typography>}
           {hasArrows && <Typography variant="caption">Arrows point in the direction the wind is blowing.</Typography>}
           <Typography variant="subtitle2">Risk at arrival</Typography>
           <Stack direction="row" useFlexGap spacing={1} sx={{ flexWrap: "wrap" }}>
@@ -81,10 +79,16 @@ export default function ForecastTimeline({ metric, forecastHour, setForecastHour
   let note = "";
   if (frame.available === 0) {
     note = "No " + metricName + " data at this hour.";
+  } else if (metric.neutralZero && !frame.hasPositive) {
+    note = frame.available < frame.locationCount
+      ? `No ${metricName} in the available readings. ${frame.available} of ${frame.locationCount} locations have ${metricName} data.`
+      : `No ${metricName} is forecast at this hour.`;
   } else if (frame.available < frame.locationCount) {
     note = frame.available + " of " + frame.locationCount + " locations have " + metricName + " data.";
-  } else if (metric.neutralZero && !frame.hasPositive) {
-    note = "No " + metricName + " is forecast at this hour.";
+  } else if (metric.field === METRICS.wind.field && !frame.hasPositive) {
+    note = "The corridor forecast shows calm winds at this hour.";
+  } else if (frame.routes.every(({ maximum }) => weatherScore(maximum, metric) === 0)) {
+    note = `Only low-intensity ${metricName} is forecast along the corridor at this hour.`;
   }
 
   return (
@@ -101,7 +105,10 @@ export default function ForecastTimeline({ metric, forecastHour, setForecastHour
           valueLabelDisplay="auto" valueLabelFormat={(hour) => "+" + hour + "h"}
           getAriaValueText={(hour) => hour + " hours from the forecast reference"} />
       </Box>
-      {note && <Typography variant="caption" color="text.secondary" role="status" display="block" sx={{ mb: 1 }}>{note}</Typography>}
+      {note && <Typography component="p" variant="caption" color="text.secondary" role="status" sx={{ mb: 1 }}>{note}</Typography>}
+      <Typography component="p" variant="caption" color="text.secondary" sx={{ mb: 1 }}>
+        Forecast preview shows conditions at the selected hour. Route recommendations use each checkpoint’s estimated arrival time.
+      </Typography>
       <Legend {...{ metric, heatmapEnabled, referenceTime }} hasArrows={frame.arrows.length > 0} />
     </Box>
   );

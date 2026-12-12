@@ -1,15 +1,69 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatRouteTradeoff, isHazardousRisk } from "../src/tripPresentation.js";
+import { blendCorridor, createHeatKernel, heatAppearance, paintHeat } from "../src/forecastHeat.js";
 import {
-  buildForecastFrame, compareExposure, forecastColor, forecastTimestamp, METRICS, MISSING_FORECAST_COLOR,
-  NEUTRAL_FORECAST_COLOR, heatGradient, prepareRoutes, weatherScore,
+  buildForecastFrame, compareExposure, crossesRoundedRiskBoundary, forecastColor, forecastTimestamp, METRICS, MISSING_FORECAST_COLOR,
+  NEUTRAL_FORECAST_COLOR, prepareRoutes, weatherScore,
 } from "../src/forecastVisualization.js";
 
 const coordinates = [
   { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 1 },
   { latitude: 1, longitude: 1 }, { latitude: 1, longitude: 2 },
 ];
+
+test("corridor blending follows road bends and weights measured values by travelled distance", () => {
+  const path = [{ x: 0, y: 0, meters: 0 }, { x: 10, y: 0, meters: 200 }, { x: 10, y: 10, meters: 300 }];
+  const bounds = { left: 4, top: 0, right: 16, bottom: 6 };
+  assert.deepEqual(blendCorridor(path, 10, 40, 5, bounds), [
+    { x: 5, y: 0, value: 20 }, { x: 10, y: 0, value: 30 }, { x: 10, y: 5, value: 35 },
+  ]);
+  assert.deepEqual(blendCorridor(path, 10, null, 5, bounds), []);
+  assert.deepEqual(blendCorridor(path, 0, 0, 5, bounds), []);
+  assert.equal(blendCorridor(path, 0, 30, 5, bounds)[0].value, 10);
+});
+
+test("heat footprints never stack overlapping readings and clear when samples disappear", () => {
+  const image = { width: 25, height: 25, data: new Uint8ClampedArray(25 * 25 * 4) };
+  const kernel = createHeatKernel(9);
+  const peak = { x: 12, y: 12, value: 40 };
+  paintHeat(image, [peak], METRICS.wind, kernel);
+  const once = image.data.slice();
+  paintHeat(image, [peak, peak, { ...peak, value: 4 }], METRICS.wind, kernel);
+  assert.deepEqual(image.data, once);
+  paintHeat(image, [{ ...peak, value: 0 }, { ...peak, value: null }], METRICS.wind, kernel);
+  assert.ok(image.data.every((channel) => channel === 0));
+});
+
+test("low wind paints a visible halo beyond the roads and fades toward the edge", () => {
+  const image = { width: 41, height: 41, data: new Uint8ClampedArray(41 * 41 * 4) };
+  const sample = { x: 20, y: 20, value: 5 };
+  paintHeat(image, [sample], METRICS.wind, createHeatKernel(18));
+  const alpha = (x) => image.data[(20 * image.width + x) * 4 + 3];
+  assert.ok(alpha(30) >= 25); // 20 CSS pixels from the sample at half-resolution.
+  assert.ok(alpha(20) > alpha(30) && alpha(30) > alpha(37));
+  assert.equal(alpha(38), 0);
+});
+
+test("heat hue follows the raw weather band independently of opacity", () => {
+  const light = heatAppearance(5, METRICS.wind);
+  const high = heatAppearance(40, METRICS.wind);
+  assert.equal(light.color, METRICS.wind.heatColors[0]);
+  assert.equal(high.color, METRICS.wind.heatColors[2]);
+  assert.ok(high.alpha > light.alpha && high.alpha < 1);
+  assert.equal(heatAppearance(1, METRICS.rain).color, METRICS.rain.heatColors[3]);
+  assert.equal(heatAppearance(1.001, METRICS.rain).color, METRICS.rain.heatColors[4]);
+  assert.equal(heatAppearance(3, METRICS.snow).color, METRICS.snow.heatColors[3]);
+  assert.equal(heatAppearance(3.001, METRICS.snow).color, METRICS.snow.heatColors[4]);
+});
+
+test("checks whether displayed precision crosses a risk boundary", () => {
+  const risk = { factors: { rain: { score: 1 }, snow: { score: 0 }, wind: { score: 0 } } };
+  assert.equal(crossesRoundedRiskBoundary({ rain_inches_per_hour: 0.2499 }, risk), true);
+  assert.equal(crossesRoundedRiskBoundary({ wind_speed_mph: 24.97 }, risk), true);
+  assert.equal(crossesRoundedRiskBoundary({ rain_inches_per_hour: 0.241, wind_speed_mph: 24.94 }, risk), false);
+  assert.equal(crossesRoundedRiskBoundary(null, risk), false);
+});
 
 test("route differences consistently describe the alternative relative to the winner", () => {
   const summary = formatRouteTradeoff({
@@ -95,11 +149,14 @@ test("all three heat layers have non-zero intensity and reflect changes at hours
     const [first, middle, last] = [0, 24, 48].map((hour) => buildForecastFrame(shapes(), cached, metric, hour));
     assert.equal(first.points.length, 3);
     assert.equal(middle.points.length, 3);
-    assert.ok(middle.points[0][2] > first.points[0][2] && first.points[0][2] > 0);
+    const field = cached.hourly_fields.indexOf(metric.field);
+    assert.equal(first.points[0][2], cached.locations[0].hourly[0][field]);
+    assert.equal(middle.points[0][2], cached.locations[0].hourly[24][field]);
+    assert.ok(heatAppearance(middle.points[0][2], metric).alpha > heatAppearance(first.points[0][2], metric).alpha);
     assert.equal(last.points.length, 0);
     assert.equal(last.available, metric.neutralZero ? 3 : 0);
   }
-  assert.equal(new Set(metrics.map((metric) => JSON.stringify(heatGradient(metric)))).size, metrics.length);
+  assert.equal(new Set(metrics.map((metric) => JSON.stringify(metric.heatColors))).size, metrics.length);
 });
 
 test("wind arrows require actual direction values in the cached forecast", () => {

@@ -45,12 +45,13 @@ function RecommendationReasons({ route, fastest, recommendation }) {
   );
 }
 
-export default memo(function RecommendationPanel({ result, onEditDeparture, loading }) {
+export default memo(function RecommendationPanel({ result, onEditDeparture, onRetryWeather, loading }) {
   const { routes, recommendation } = result;
   const route = routes.find(({ id }) => id === recommendation.route_id);
   if (!route) {
     const containsNoTravel = routes.some(({ risk_summary: risk }) => risk.level === "no_travel");
     const allNoTravel = routes.length > 0 && routes.every(({ risk_summary: risk }) => risk.level === "no_travel");
+    const retryAvailable = onRetryWeather && !containsNoTravel && result.weather.complete_checkpoints === 0;
     return (
       <Alert component="section" aria-labelledby="recommendation-title" severity={containsNoTravel ? "error" : "warning"}>
         <AlertTitle id="recommendation-title" component="h2" variant="h2">No advisable route available</AlertTitle>
@@ -66,8 +67,14 @@ export default memo(function RecommendationPanel({ result, onEditDeparture, load
             </Typography>
           ))}
         </Box>
-        <Button color="inherit" variant="outlined" onClick={onEditDeparture} disabled={loading}
-          aria-label="Edit departure time">Edit Departure Time</Button>
+        {retryAvailable ? (
+          <Button color="inherit" variant="outlined" onClick={onRetryWeather} disabled={loading}>
+            {loading ? "Retrying trip…" : "Retry same trip"}
+          </Button>
+        ) : (
+          <Button color="inherit" variant="outlined" onClick={onEditDeparture} disabled={loading}
+            aria-label="Edit departure time">Edit Departure Time</Button>
+        )}
       </Alert>
     );
   }

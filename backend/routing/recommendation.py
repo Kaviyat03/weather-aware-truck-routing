@@ -94,6 +94,8 @@ def _compare(winner, alternative):
 
 
 def recommend_route(routes):
+    fastest = min((route['durationSeconds'] for route in routes), default=None)
+    fastest_route_ids = [route['id'] for route in routes if route['durationSeconds'] == fastest]
     eligible = sorted((route for route in routes if route['risk_summary']['eligible']), key=_priority)
     if not eligible:
         levels = [route['risk_summary']['level'] for route in routes]
@@ -105,14 +107,12 @@ def recommend_route(routes):
         return {
             'route_id': None,
             'explanation': explanation,
-            'fastest_route_ids': [],
+            'fastest_route_ids': fastest_route_ids,
             'fastest_alternative_id': None,
             'comparisons': [],
         }
 
     winner = eligible[0]
-    fastest = min(route['durationSeconds'] for route in routes)
-    fastest_route_ids = [route['id'] for route in routes if route['durationSeconds'] == fastest]
     alternatives = [route for route in routes if route['id'] != winner['id']]
     comparisons = [_compare(winner, route) for route in alternatives]
     fastest_alternative = min(alternatives, key=lambda route: route['durationSeconds'], default=None)

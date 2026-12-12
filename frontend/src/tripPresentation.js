@@ -50,13 +50,6 @@ function formatMilesDifference(value) {
   return value < 0.1 ? "Less than 0.1" : miles.format(value);
 }
 
-export function formatTripDelta(seconds, distance) {
-  const signed = (value, format) => `${value > 0 ? "+" : "−"}${format(Math.abs(value))}`;
-  const time = seconds === 0 ? null : signed(seconds, formatDuration);
-  const length = Math.abs(distance) < 0.05 ? null : signed(distance, (value) => `${miles.format(value)} mi`);
-  return [time, length].filter(Boolean).join(", ") || "Same time and distance";
-}
-
 export function formatHazardTradeoff({ high_miles_avoided: high, severe_miles_avoided: severe }, fromWinner = false) {
   return [["High", high], ["Severe", severe]].map(([label, value]) => value === null
     ? `${label} miles unavailable`

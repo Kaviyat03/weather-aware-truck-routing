@@ -44,9 +44,16 @@ def us_city_and_state(query):
     return None
 
 
-def matches_us_municipality(candidate, city_state):
-    if candidate.get('entityType') != 'Municipality':
-        return False
+def us_city_state_zip(query):
+    city_state_query, _, postal_code = query.rpartition(' ')
+    if len(postal_code) == 5 and postal_code.isascii() and postal_code.isdecimal():
+        city_state = us_city_and_state(city_state_query)
+        if city_state:
+            return city_state, postal_code
+    return None
+
+
+def matches_us_locality(candidate, city_state):
     address = candidate['address']
     state = (_state_code(address.get('countrySubdivisionCode'))
              or _state_code(address.get('countrySubdivision'))

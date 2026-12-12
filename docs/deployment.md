@@ -6,7 +6,7 @@ The project can use a static Vercel frontend and a Render Python web service. Re
 
 Use the intended repository or initialize one if this is your first local copy. Review the staged filenames with `git status --short` before committing. The root ignore rules cover live environment files, virtual environments, dependencies, SQLite and build outputs. Check that both `.env.example` files are available in the repo.
 
-The TomTom key previously included in an archive has been rotated. Share the GitHub repository or a Git-tracked archive after reviewing its contents. Keep the replacement key in the Render environment.
+Store provider credentials in the backend service environment. Vercel needs the public backend URL.
 
 ## Render
 
@@ -24,7 +24,7 @@ The start command declares HTTPS to Django because Render's public load balancer
 | `DJANGO_SECRET_KEY` | A new high-entropy signing key generated locally and added as a secret |
 | `DJANGO_ALLOWED_HOSTS` | Backend hostname only, for example `your-api.onrender.com` |
 | `DJANGO_CORS_ORIGINS` | Exact frontend origin including `https://`, with no trailing slash |
-| `TOMTOM_API_KEY` | Replacement server-side key with Geocoding and Routing access |
+| `TOMTOM_API_KEY` | Server-side key with Geocoding and Routing access |
 | `OPEN_METEO_API_KEY` | Optional customer API key |
 | `DJANGO_TRUST_HTTPS_PROXY` | `0` for the start command above |
 | `ROUTE_API_TIMING` | `0` normally, or `1` for operational diagnostics |
